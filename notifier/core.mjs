@@ -6,7 +6,12 @@
 const API = 'https://api.itcharge.ru/graphql/cp';
 const TENANT = 'itcharge';
 const FINISHED = new Set(['FINISHED_SUCCESS', 'FINISHED_WITH_ERROR', 'CANCELED']);
-const PAGE_SIZE = 50; // столько последних транзакций проверяем за запуск
+const PAGE_SIZE = 50; // столько последних транзакций в полной выборке
+// Чтобы не грузить базу IT Charge: раз в минуту — лёгкая проверка (последние PULSE_SIZE транзакций, только номер
+// и статус, плюс связь станций — одним запросом); полная выборка — только когда в ней есть смысл (needFull).
+const PULSE_SIZE = 10;
+const FULL_ACTIVE_MIN = 10; // идёт зарядка или висит зависшая сессия — полная выборка не реже (проверить, не зависла ли)
+const FULL_IDLE_MIN = 60; // в остальное время — раз в час, на всякий случай
 const KEEP_IDS = 300;
 const OFFLINE_GRACE_MIN = 5; // короткие переподключения станции тревогу не поднимают
 const DAILY_HOUR_MSK = 22; // суточный итог: с 22:00 вчера до 22:00 сегодня по Москве
@@ -580,6 +585,30 @@ async function transactionsPage(token, number, size) {
 
 const latestTransactions = (token) => transactionsPage(token, 1, PAGE_SIZE);
 
+// Лёгкая проверка: последние транзакции (номер и статус) и связь станций — один запрос.
+async function pulse(token) {
+  const data = await gql(
+    `query($page: Page!, $orderBy: [TransactionsListRequestOrderInputType!], $stations: Page!) {
+      TransactionsList(page: $page, orderBy: $orderBy) { rows { id transactionStep } }
+      ChargingStationsList(page: $stations) { rows { ${STATION_FIELDS} } }
+    }`,
+    { page: { size: PULSE_SIZE, number: 1 }, orderBy: [{ seqNo: 'desc' }], stations: { size: 100, number: 1 } },
+    token,
+  );
+  return { rows: data.TransactionsList.rows, stations: data.ChargingStationsList.rows };
+}
+
+// Нужна ли полная выборка: среди последних транзакций что-то появилось или сменило статус; неудачная попытка
+// ждёт таймера тревоги; идёт зарядка — раз в FULL_ACTIVE_MIN; иначе раз в FULL_IDLE_MIN. Ответ ✅ на тревогу
+// ждать не нужно: новая попытка или зарядка клиента — это новая транзакция, её видно в лёгкой проверке.
+export function needFull(pulseRows, state, now = Date.now()) {
+  const sig = pulseRows.map((r) => `${r.id}:${r.transactionStep}`).join(',');
+  if (!state) return { full: true, sig };
+  const active = pulseRows.some((r) => ACTIVE.has(r.transactionStep)) || Object.keys(state.stuck ?? {}).length > 0;
+  const every = (active ? FULL_ACTIVE_MIN : FULL_IDLE_MIN) * 60e3 - 30e3; // cron не точен до секунды
+  return { full: sig !== state.pulse || Boolean(state.failWait) || now - (state.fullAt ?? 0) >= every, sig };
+}
+
 // Все транзакции, начатые после since (страницы идут от новых к старым).
 // Транзакции, созданные в [from, to) — фильтр по дате на стороне API (range), без листания всей истории.
 async function transactionsInRange(token, from, to, fields = TX_FIELDS) {
@@ -639,11 +668,6 @@ async function transactionsSince(token, since) {
     if (rows.length < 100 || rows.some((r) => Date.parse(r.startedTimestamp) < since)) break;
   }
   return all;
-}
-
-async function stationStatuses(token) {
-  const data = await gql(`query { ChargingStationsList(page: { size: 100, number: 1 }) { rows { ${STATION_FIELDS} } } }`, {}, token);
-  return data.ChargingStationsList.rows;
 }
 
 // Телефон клиента по транзакции — запрашивается только для тревоги «позвоните клиенту»
@@ -756,8 +780,13 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   const client = itchargeClient(secrets, token);
   const withToken = client.withToken;
 
-  const [rows, stations] = await withToken((t) => Promise.all([latestTransactions(t), stationStatuses(t)]));
-  const log = [];
+  // Раз в минуту — лёгкий запрос; полная выборка последних транзакций — только когда нужна (или в тестовом запуске).
+  const p = await withToken((t) => pulse(t));
+  const stations = p.stations;
+  const { full: needed, sig } = needFull(p.rows, state, now);
+  const full = needed || test;
+  const rows = full ? await withToken((t) => latestTransactions(t)) : [];
+  const log = [full ? 'полная выборка' : 'лёгкая проверка: без изменений'];
 
   // Телефон клиента показываем только в закрытом канале: в публичном его увидел бы кто угодно.
   let channelPublic = null;
@@ -800,10 +829,10 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   }
 
   const stationMsgs = stationEvents(stations, state, now);
-  const charges = firstRun ? [] : pickNew(rows, state);
+  const charges = firstRun || !full ? [] : pickNew(rows, state);
 
   // Неудачные попытки: тревога через FAIL_GRACE_MIN и ответ ✅, если клиент всё же зарядился.
-  const fail = failureUpdates(rows, state, now);
+  const fail = full ? failureUpdates(rows, state, now) : { alerts: [], follows: [] };
   for (const f of fail.follows.filter((x) => x.silent)) f.apply();
   const failMsgs = [];
   for (const a of fail.alerts) {
@@ -818,9 +847,9 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   const followMsgs = fail.follows.filter((x) => !x.silent);
 
   // Зависшие сессии: тревога один раз, ✅ ответом, когда её закроют. Ушедшие из последних транзакций запрашиваем по id.
-  const gone = Object.keys(state.stuck ?? {}).filter((id) => !rows.some((r) => r.id === id));
+  const gone = full ? Object.keys(state.stuck ?? {}).filter((id) => !rows.some((r) => r.id === id)) : [];
   const known = gone.length ? (await Promise.all(gone.map((id) => withToken((t) => transactionById(t, id)).catch(() => null)))).filter(Boolean) : [];
-  const stuck = stuckUpdates(rows, stations, state, now, known);
+  const stuck = full ? stuckUpdates(rows, stations, state, now, known) : { alerts: [], follows: [] };
   for (const f of stuck.follows.filter((x) => x.silent)) f.apply();
   const stuckMsgs = [...stuck.alerts, ...stuck.follows.filter((x) => !x.silent)];
 
@@ -866,6 +895,14 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
     }
   } catch (err) {
     error = err.message;
+  }
+  if (full) {
+    state.fullAt = now;
+    // неудачная попытка ждёт своего таймера — следующую минуту тоже смотрим полностью
+    const seen = new Set(state.failSeen ?? []);
+    state.failWait = rows.some((r) => isFail(r) && !seen.has(r.id));
+    // запоминаем, что видели, только если всё отправилось — иначе в следующую минуту полная выборка повторится
+    if (!error) state.pulse = sig;
   }
   state.notified = state.notified.slice(-KEEP_IDS);
   if (state.failSeen) state.failSeen = state.failSeen.slice(-KEEP_IDS);
