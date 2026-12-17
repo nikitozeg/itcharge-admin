@@ -265,11 +265,12 @@ export function formatInvoiceAck(results, statuses, { actMonths = [] } = {}) {
   return lines.join('\n');
 }
 
-// Название PDF по счетам в нём: пакет ТНС — по месяцу окончательного, отдельный счёт — по виду и месяцу.
+// Название PDF по счетам в нём: пакет ТНС — по месяцу окончательного, отдельный счёт (или комплект авансов
+// без окончательного) — по виду и месяцу каждого счёта.
+const invTitle = (i) => `${KINDS[i.kind][0].toUpperCase() + KINDS[i.kind].slice(1)} за ${monthTitle(startOfKey(i.month))}`;
 export function docTitle(list) {
-  if (list.length > 1) return `Пакет за ${monthTitle(startOfKey((list.find((i) => i.kind === 'final') ?? list[0]).month))}`;
-  const k = KINDS[list[0].kind];
-  return `${k[0].toUpperCase() + k.slice(1)} за ${monthTitle(startOfKey(list[0].month))}`;
+  const fin = list.find((i) => i.kind === 'final');
+  return list.length > 1 && fin ? `Пакет за ${monthTitle(startOfKey(fin.month))}` : list.map(invTitle).join(', ');
 }
 
 // Кнопки-ссылки на PDF в канале для карточки месяца — документы, где есть счёт за этот месяц.
@@ -280,9 +281,9 @@ export function docButtons(docs, key, link) {
     const list = typeof d.invoices === 'string' ? JSON.parse(d.invoices) : d.invoices;
     const here = list.filter((i) => i.month === key);
     if (!here.length) return null;
-    // у пакета дописываем, что в нём за этот месяц, — если это не сам окончательный
+    // у пакета дописываем, что в нём за этот месяц, — если это не сам окончательный; комплект авансов — по счетам месяца
     const fin = list.find((i) => i.kind === 'final');
-    const text = `${docTitle(list)}${list.length > 1 && fin?.month !== key ? ` — ${here.map((i) => KINDS[i.kind]).join(', ')}` : ''}`;
+    const text = !fin ? here.map(invTitle).join(', ') : `${docTitle(list)}${list.length > 1 && fin.month !== key ? ` — ${here.map((i) => KINDS[i.kind]).join(', ')}` : ''}`;
     return { order: Math.min(...here.map((i) => rank[i.kind] ?? 9)), msg: d.doc_msg, text: `📄 ${text}` };
   }).filter(Boolean).sort((a, b) => a.order - b.order || b.msg - a.msg).slice(0, 8).map((b) => [{ text: b.text, url: link(b.msg) }]);
 }
