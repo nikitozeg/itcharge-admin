@@ -193,14 +193,17 @@ const monthCharge = (inv) => {
 // Свет за месяц по счетам — начислено по окончательному или акту сверки; null — пока неизвестно.
 const monthElectricity = (st) => monthCharge(st.items.find((i) => i.kind === 'final').inv);
 
-// Сколько стоит свет на 1 кВт⋅ч, отпущенный машинам: начислено ТНС ÷ отпущено по IT Charge за месяцы,
-// где счета известны полностью, — так в цене сразу НДС и потери станции (по счётчику всегда больше, чем машинам).
+// Сколько стоит свет на 1 кВт⋅ч, отпущенный машинам: начислено ТНС ÷ отпущено по IT Charge за последние
+// PRICE_MONTHS месяцев, где начисление известно, — так в цене сразу НДС и потери станции (по счётчику всегда
+// больше, чем машинам). Месяцев немного: тариф ТНС меняется каждый месяц, длинная средняя за ним не успевает.
 // monthKwh — { 'YYYY-MM': кВт⋅ч }. Если таких месяцев нет — тариф из последнего счёта с НДС, без потерь.
+const PRICE_MONTHS = 3;
 export function electricityPerKwh(invoices, monthKwh = {}) {
   let rub = 0;
   let kwh = 0;
   const months = [];
-  for (const [key, k] of Object.entries(monthKwh)) {
+  for (const [key, k] of Object.entries(monthKwh).sort((a, b) => b[0].localeCompare(a[0]))) {
+    if (months.length >= PRICE_MONTHS) break;
     const e = k > 0 ? monthElectricity(monthInvoices(invoices, key)) : null;
     if (e == null) continue;
     rub += e;

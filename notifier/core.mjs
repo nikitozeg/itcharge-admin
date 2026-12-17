@@ -18,7 +18,7 @@ const DAILY_HOUR_MSK = 22; // суточный итог: с 22:00 вчера д�
 const MSK = 3 * 3600e3; // МСК без перехода на летнее время
 const DAY = 86400e3;
 export const IT_CHARGE_FEE = 0.06; // комиссия IT Charge: выплата за месяц — ровно 94% выручки (сверено по банку)
-const KWH_MONTHS = 6; // за столько прошлых месяцев помним отпущенные кВт⋅ч — для цены света на кВт⋅ч
+const KWH_MONTHS = 6; // за столько прошлых месяцев помним отпущенные кВт⋅ч — цена света берётся по 3 последним со счётом
 
 const CONNECTORS = { GBT_DC: 'GB/T DC', GBT_AC: 'GB/T AC', C_TYPE2: 'Type 2', C_TYPE1: 'Type 1', C_CCS2: 'CCS2', C_CHADEMO: 'CHAdeMO' };
 const INITIATORS = { CUSTOMER: 'клиент', CHARGING_STATION: 'станция', USER: 'оператор', CSMS_BALANCE_EXCEEDED: 'кончился баланс', CAR: 'машина', OCPI: 'роуминг' };
