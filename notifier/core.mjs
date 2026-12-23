@@ -17,6 +17,7 @@ const OFFLINE_GRACE_MIN = 5; // короткие переподключения 
 const DAILY_HOUR_MSK = 22; // суточный итог: с 22:00 вчера до 22:00 сегодня по Москве
 const MSK = 3 * 3600e3; // МСК без перехода на летнее время
 const DAY = 86400e3;
+const OWN_PRICES = [14, 17]; // личная цена владельца, ₽/кВт⋅ч: 14 до 2027 года, потом 17 — по себестоимости
 export const IT_CHARGE_FEE = 0.06; // комиссия IT Charge: выплата за месяц — ровно 94% выручки (сверено по банку)
 const KWH_MONTHS = 6; // за столько прошлых месяцев помним отпущенные кВт⋅ч — цена света берётся по 3 последним со счётом
 
@@ -136,13 +137,13 @@ export function formatMessage(t, { test = false, parallel = null, costs = null }
 
   // Цена за кВт⋅ч: из тарифа, если он покиловаттный, иначе — сумма / энергия.
   const perKwh = t.tariff?.type === 'PER_KW' && t.tariff?.amount ? t.tariff.amount : kwh > 0 && rub ? rub / kwh : null;
-  // ❗ сверху — бесплатный тариф (нет тарифа или 0 ₽ и оплаты нет) или 14 ₽: так электричество не окупается.
+  // ❗ сверху — бесплатный тариф (нет тарифа или 0 ₽ и оплаты нет) или личная цена владельца: на таких зарядках станция не зарабатывает.
   const isFree = kwh > 0 && !(rub > 0) && !(t.tariff?.amount > 0);
-  const is14 = !isFree && perKwh != null && Math.abs(perKwh - 14) < 0.05;
+  const ownPrice = !isFree && perKwh != null ? OWN_PRICES.find((p) => Math.abs(perKwh - p) < 0.05) : null;
 
   const lines = [];
   if (isFree) lines.push('❗ <b>Бесплатный тариф</b> — зарядка без оплаты');
-  if (is14) lines.push('❗ <b>Тариф 14 ₽/кВт⋅ч</b>');
+  if (ownPrice) lines.push(`❗ <b>Тариф ${ownPrice} ₽/кВт⋅ч</b>`);
   if (test) lines.push('🧪 <i>Тестовое сообщение — последняя завершённая зарядка</i>');
   // Название станции не пишем — её видно по разъёму; без разъёма — название как запасной вариант.
   lines.push(`${icon} <b>${esc(conn || t.chargingStation?.name || 'Зарядка')}</b>${status}`);
