@@ -34,6 +34,10 @@ const AFTER_CHARGE_KWH = 5; // зарядка меньше этого могла
 const STUCK_MIN = 30;
 const STUCK_KEEP_DAYS = 7; // столько ждём, что зависшую закроют, чтобы ответить ✅
 const ACTIVE = new Set(['CHARGING', 'CABLE_PLUGGED_IN', 'WAITING_FOR_CABLE_INSERT', 'OFFLINE']);
+// Сверка суммы: в сообщениях и итогах — счёт из IT Charge; не сходится с кВт⋅ч × цену тарифа — отдельное сообщение.
+const MATH_TOLERANCE = 0.05; // ₽: копейка-другая — это округление
+const MATH_WAIT_MIN = 3; // запись могла ещё не обновиться целиком — сверяем через столько после последнего изменения
+const KEEP_CHARGE_MSG = 60; // для стольких последних зарядок помним сообщение, чтобы ответить на него
 const STOP_REASONS = {
   EVDISCONNECTED: 'связь с машиной разорвана', REMOTE: 'остановлено из приложения', LOCAL: 'остановлено кнопкой на станции',
   OTHER: 'другая причина', TIMEOUT: 'машина не ответила вовремя', DEAUTHORIZED: 'авторизация отклонена', EMERGENCYSTOP: 'аварийная кнопка', POWERLOSS: 'пропало питание',
@@ -54,6 +58,7 @@ const fmtDuration = (min) => {
   if (m < 1440) return `${Math.floor(m / 60)} ч ${String(m % 60).padStart(2, '0')} мин`;
   return `${Math.floor(m / 1440)} д ${Math.floor((m % 1440) / 60)} ч`;
 };
+const rubOf = (r) => r.invoice?.amount ?? r.payment?.amount ?? 0;
 const fmtWhen = (date) => `${dateFmt.format(date)}, ${timeFmt.format(date)}`;
 const plural = (n, one, few, many) => {
   const n10 = n % 10;
@@ -180,7 +185,7 @@ export function pickNew(rows, state) {
   const notified = new Set(state.notified);
   return rows
     .filter((r) => r.seqNo > state.floor && FINISHED.has(r.transactionStep) && !notified.has(r.id))
-    .filter((r) => !(r.transactionStep === 'CANCELED' && !(r.totalKW > 0)))
+    .filter((r) => !(r.transactionStep === 'CANCELED' && !(r.totalKW > 0) && !(rubOf(r) > 0)))
     .sort((a, b) => Date.parse(a.stoppedTimestamp ?? 0) - Date.parse(b.stoppedTimestamp ?? 0));
 }
 
@@ -255,10 +260,10 @@ export const monthTitle = (start) => {
   const d = new Date(start + MSK);
   return `${MONTH_NAMES[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 };
-// Завершённые зарядки с энергией, закончившиеся в [start, end).
+// Завершённые зарядки, закончившиеся в [start, end): с энергией или со счётом (бывает, что энергия в IT Charge обнулилась).
 export const doneIn = (rows, start, end) => rows.filter((r) => {
   const stop = Date.parse(r.stoppedTimestamp ?? '');
-  return FINISHED.has(r.transactionStep) && r.totalKW > 0 && stop >= start && stop < end;
+  return FINISHED.has(r.transactionStep) && (r.totalKW > 0 || rubOf(r) > 0) && stop >= start && stop < end;
 });
 export const STOP_GROUPS = [['CUSTOMER', 'клиент'], ['CHARGING_STATION', 'станция (машина зарядилась)'], ['CSMS_BALANCE_EXCEEDED', 'кончился баланс']];
 
@@ -395,12 +400,69 @@ async function transactionById(token, id) {
   return data.TransactionsList.rows[0] ?? null;
 }
 
+// ---------- сверка суммы ----------
+
+// Счёт в IT Charge против кВт⋅ч × цену тарифа. null — сходится или сверить нечем (тариф не за кВт⋅ч, бесплатная зарядка).
+export function sumMismatch(r) {
+  const kwh = r.totalKW ?? 0;
+  const rub = rubOf(r);
+  const price = r.tariff?.type === 'PER_KW' ? r.tariff.amount ?? null : null;
+  const expected = price != null ? kwh * price : !r.tariff && !(kwh > 0) ? 0 : null;
+  return expected != null && Math.abs(rub - expected) > MATH_TOLERANCE ? { kwh, rub, price, expected } : null;
+}
+
+const mismatched = (rows) => rows.filter((r) => FINISHED.has(r.transactionStep) && sumMismatch(r));
+
+// Сообщения о несовпадениях — по одному на зарядку, даже если сумма изменилась уже после сообщения о ней.
+// Много сразу (например, сменили тарифы задним числом) — одним списком. apply() — после отправки.
+export function mathUpdates(rows, state, now = Date.now()) {
+  const bad = mismatched(rows);
+  if (!state.mathSeen) {
+    state.mathSeen = bad.map((r) => r.id); // впервые — старое не разбираем
+    return [];
+  }
+  const seen = new Set(state.mathSeen);
+  const ready = bad.filter((r) => !seen.has(r.id) && now - Math.max(tStop(r), Date.parse(r.updatedAt ?? '') || 0) >= MATH_WAIT_MIN * 60e3);
+  const apply = (list) => () => state.mathSeen.push(...list.map((r) => r.id));
+  if (ready.length > 3) return [{ text: formatMismatchList(ready), apply: apply(ready) }];
+  return ready.map((r) => ({ text: formatMismatch(r), replyTo: state.chargeMsg?.[r.id] ?? null, apply: apply([r]) }));
+}
+
+const hasBill = (r) => (r.invoice?.amount ?? r.payment?.amount) != null;
+const signedRub = (x) => `${x < 0 ? '−' : '+'}${nf2.format(Math.abs(x))} ₽`;
+
+export function formatMismatch(r) {
+  const m = sumMismatch(r);
+  const conn = CONNECTORS[r.connector?.type] ?? r.connector?.type?.replace(/^C_/, '').replace(/_/g, ' ') ?? '';
+  const lines = [
+    '⚠️ <b>Сумма не сходится</b>',
+    `🔌 <b>${esc(conn || 'Разъём')}</b>${r.connector?.id != null ? ` · разъём ${r.connector.id}` : ''} · ${esc(shortStation(r.chargingStation?.name))}`,
+    `⏱ ${fmtWhen(new Date(tStart(r)))}–${timeFmt.format(new Date(tStop(r)))}`,
+    `💰 в IT Charge: <b>${hasBill(r) ? `${nf2.format(m.rub)} ₽` : 'счёт не выставлен'}</b>`,
+    `🔢 по расчёту: ${nf2.format(m.kwh)} кВт⋅ч${m.price != null ? ` × ${nf2.format(m.price)} ₽` : ''} = <b>${nf2.format(m.expected)} ₽</b> · разница ${signedRub(m.rub - m.expected)}`,
+  ];
+  if (!(m.kwh > 0) && m.price > 0) lines.push(`💡 ${nf2.format(m.rub)} ₽ — это ${nf2.format(m.rub / m.price)} кВт⋅ч по ${nf2.format(m.price)} ₽: возможно, энергия в IT Charge не записалась`);
+  if (r.authorization?.customer?.seqNo != null) lines.push(`👤 клиент №${r.authorization.customer.seqNo}`);
+  lines.push(`🧾 транзакция №${r.seqNo}`);
+  return lines.join('\n');
+}
+
+function formatMismatchList(list) {
+  const lines = [`⚠️ <b>Суммы не сходятся у ${list.length} ${plural(list.length, 'зарядки', 'зарядок', 'зарядок')}</b>`];
+  for (const r of list.slice(0, 20)) {
+    const m = sumMismatch(r);
+    lines.push(`• №${r.seqNo}: в IT Charge ${hasBill(r) ? `${nf2.format(m.rub)} ₽` : 'нет счёта'}, по расчёту ${nf2.format(m.expected)} ₽`);
+  }
+  if (list.length > 20) lines.push(`… и ещё ${list.length - 20}`);
+  return lines.join('\n');
+}
+
 // ---------- неудачные попытки зарядки ----------
 
 const tStart = (r) => Date.parse(r.startedTimestamp ?? '') || 0;
 const tStop = (r) => Date.parse(r.stoppedTimestamp ?? '') || tStart(r);
-const isFail = (r) => (r.transactionStep === 'CANCELED' || r.transactionStep === 'FINISHED_WITH_ERROR') && !(r.totalKW > 0);
-const isCharge = (r) => r.totalKW > 0 || r.transactionStep === 'CHARGING';
+const isFail = (r) => (r.transactionStep === 'CANCELED' || r.transactionStep === 'FINISHED_WITH_ERROR') && !(r.totalKW > 0) && !(rubOf(r) > 0);
+const isCharge = (r) => r.totalKW > 0 || rubOf(r) > 0 || r.transactionStep === 'CHARGING';
 // Кто пытается заряжаться: клиент на станции; без клиента — разъём станции.
 const whoKey = (r) => `${r.chargingStation?.id ?? r.chargingStation?.name}|${r.authorization?.customer?.id ?? `разъём ${r.connector?.id}`}`;
 
@@ -600,14 +662,14 @@ async function pulse(token) {
 }
 
 // Нужна ли полная выборка: среди последних транзакций что-то появилось или сменило статус; неудачная попытка
-// ждёт таймера тревоги; идёт зарядка — раз в FULL_ACTIVE_MIN; иначе раз в FULL_IDLE_MIN. Ответ ✅ на тревогу
+// ждёт таймера тревоги или сумма не сошлась и ждёт повторной сверки; идёт зарядка — раз в FULL_ACTIVE_MIN; иначе раз в FULL_IDLE_MIN. Ответ ✅ на тревогу
 // ждать не нужно: новая попытка или зарядка клиента — это новая транзакция, её видно в лёгкой проверке.
 export function needFull(pulseRows, state, now = Date.now()) {
   const sig = pulseRows.map((r) => `${r.id}:${r.transactionStep}`).join(',');
   if (!state) return { full: true, sig };
   const active = pulseRows.some((r) => ACTIVE.has(r.transactionStep)) || Object.keys(state.stuck ?? {}).length > 0;
   const every = (active ? FULL_ACTIVE_MIN : FULL_IDLE_MIN) * 60e3 - 30e3; // cron не точен до секунды
-  return { full: sig !== state.pulse || Boolean(state.failWait) || now - (state.fullAt ?? 0) >= every, sig };
+  return { full: sig !== state.pulse || Boolean(state.failWait) || Boolean(state.mathWait) || now - (state.fullAt ?? 0) >= every, sig };
 }
 
 // Все транзакции, начатые после since (страницы идут от новых к старым).
@@ -854,13 +916,23 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   for (const f of stuck.follows.filter((x) => x.silent)) f.apply();
   const stuckMsgs = [...stuck.alerts, ...stuck.follows.filter((x) => !x.silent)];
 
+  // сумма в панели не равна кВт⋅ч × цену — отдельным сообщением, ответом на сообщение о зарядке
+  const mathMsgs = full ? mathUpdates(rows, state, now) : [];
+
   if (charges.length) await loadCosts();
   const queue = [
     ...stationMsgs,
     ...stuckMsgs,
     ...failMsgs,
     ...followMsgs,
-    ...charges.map((t) => ({ text: formatMessage(t, { parallel: parallelInfo(t, rows, now), costs }), apply: () => state.notified.push(t.id) })),
+    ...charges.map((t) => ({
+      text: formatMessage(t, { parallel: parallelInfo(t, rows, now), costs }),
+      apply: (msgId) => {
+        state.notified.push(t.id);
+        (state.chargeMsg ??= {})[t.id] = msgId;
+      },
+    })),
+    ...mathMsgs,
   ];
 
   // Суточный итог — один раз за сутки. Впервые — без отправки: начинаем со следующих 22:00.
@@ -902,11 +974,16 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
     // неудачная попытка ждёт своего таймера — следующую минуту тоже смотрим полностью
     const seen = new Set(state.failSeen ?? []);
     state.failWait = rows.some((r) => isFail(r) && !seen.has(r.id));
+    // сумма не сошлась, но сверять рано или сообщение не ушло — тоже
+    const checked = new Set(state.mathSeen ?? []);
+    state.mathWait = mismatched(rows).some((r) => !checked.has(r.id));
     // запоминаем, что видели, только если всё отправилось — иначе в следующую минуту полная выборка повторится
     if (!error) state.pulse = sig;
   }
   state.notified = state.notified.slice(-KEEP_IDS);
   if (state.failSeen) state.failSeen = state.failSeen.slice(-KEEP_IDS);
-  log.push(`новых зарядок: ${charges.length}, событий связи: ${stationMsgs.length}, неудачных попыток: ${failMsgs.length} (+${followMsgs.length} ✅), зависших сессий: ${stuck.alerts.length} (+${stuckMsgs.length - stuck.alerts.length} ✅), суточный итог: ${daily ? 'да' : 'нет'}, месячный итог: ${monthly ? 'да' : 'нет'}, опубликовано: ${sent}`);
+  if (state.mathSeen) state.mathSeen = state.mathSeen.slice(-KEEP_IDS);
+  if (state.chargeMsg) state.chargeMsg = Object.fromEntries(Object.entries(state.chargeMsg).slice(-KEEP_CHARGE_MSG));
+  log.push(`новых зарядок: ${charges.length}, событий связи: ${stationMsgs.length}, неудачных попыток: ${failMsgs.length} (+${followMsgs.length} ✅), зависших сессий: ${stuck.alerts.length} (+${stuckMsgs.length - stuck.alerts.length} ✅), суммы не сходятся: ${mathMsgs.length}, суточный итог: ${daily ? 'да' : 'нет'}, месячный итог: ${monthly ? 'да' : 'нет'}, опубликовано: ${sent}`);
   return { state, token: client.token(), log: log.join('; '), error };
 }
