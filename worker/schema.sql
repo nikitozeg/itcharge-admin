@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS docs (
   added TEXT NOT NULL
 );
 
+-- Зарядки, к сообщениям которых осталось добавить график мощности (worker/charts.mjs)
+CREATE TABLE IF NOT EXISTS charts (
+  tx_id TEXT PRIMARY KEY,
+  msg_id INTEGER NOT NULL,      -- сообщение о зарядке в канале
+  text TEXT NOT NULL,           -- его текст: при добавлении картинки Telegram просит передать подпись целиком
+  tries INTEGER NOT NULL DEFAULT 0,
+  added TEXT NOT NULL
+);
+
 -- Очередь PDF из канала: разбор может не уложиться в лимит процессора — тогда повтор по cron
 CREATE TABLE IF NOT EXISTS inbox (
   doc_msg INTEGER PRIMARY KEY,

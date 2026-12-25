@@ -5,6 +5,7 @@
 import { check } from '../notifier/core.mjs';
 import { electricityPerKwh } from '../notifier/invoices.mjs';
 import { getKv, setKv } from './db.mjs';
+import { queueCharts, drawNextChart, chargeChart } from './charts.mjs';
 import { handleUpdate, retryInbox, postMenu, setWebhook, parseInvoicePdf, loadInvoices, archiveDoc } from './telegram.mjs';
 
 const LOCK_TTL = 120e3; // проверку дольше двух минут считаем зависшей
@@ -37,6 +38,7 @@ async function runOnce(env, { test = false, monthlyTest = false } = {}) {
     const nextState = result.state ? JSON.stringify(result.state) : null;
     if (nextState && nextState !== stateRaw) await setKv(db, 'state', nextState);
     if (result.token && result.token !== token) await setKv(db, 'token', result.token);
+    if (result.posted?.length) await queueCharts(db, result.posted).catch((err) => console.log('графики:', err.message)); // после состояния: оно важнее
     if (opsRaw && result.opsChat && JSON.stringify(result.opsChat) !== opsRaw) await setKv(db, 'opsChat', JSON.stringify(result.opsChat));
     await setKv(db, 'lastRun', JSON.stringify({ at: new Date(now).toISOString(), ok: !result.error }));
     return result;
@@ -49,6 +51,8 @@ export default {
   async scheduled(event, env) {
     const result = await runOnce(env);
     console.log(result.log);
+    // график к последней зарядке — после сохранения состояния, см. worker/charts.mjs
+    await drawNextChart(env).then((s) => s && console.log(s)).catch((err) => console.log(err.message));
     // счёт, который не успел разобраться при загрузке, — после основной проверки, чтобы её не задерживать
     await retryInbox(env).catch((err) => console.log('очередь счетов:', err.message));
     if (result.error) throw new Error(result.error);
@@ -68,7 +72,7 @@ export default {
     }
 
     // Ручной запуск: POST /run (?test=1 — тестовые сообщения, ?monthly=1 — пример месячного итога,
-    // ?setup=webhook, ?menu=1, ?parse=1, ?doc=1), только с ключом.
+    // ?setup=webhook, ?menu=1, ?parse=1, ?doc=1, ?chart=<id>), только с ключом.
     if (url.pathname === '/run' && request.method === 'POST') {
       if (!env.ADMIN_KEY || request.headers.get('authorization') !== `Bearer ${env.ADMIN_KEY}`) {
         return new Response('forbidden', { status: 403 });
@@ -76,6 +80,11 @@ export default {
       // ?setup=webhook — подключить вебхук Telegram; ?menu=1 — выложить в канал меню с месяцами
       if (url.searchParams.get('setup') === 'webhook') return Response.json(await setWebhook(env, url.origin));
       if (url.searchParams.get('menu') === '1') return Response.json(await postMenu(env));
+      // ?chart=<id транзакции> — посмотреть график зарядки, в канал ничего не уходит
+      if (url.searchParams.get('chart')) {
+        const png = await chargeChart(env, url.searchParams.get('chart'));
+        return png ? new Response(png, { headers: { 'content-type': 'image/png' } }) : new Response('нет данных', { status: 404 });
+      }
       // ?parse=1 с PDF в теле — проверить распознавание счёта, ничего не сохраняя
       if (url.searchParams.get('parse') === '1') return Response.json(await parseInvoicePdf(new Uint8Array(await request.arrayBuffer())));
       // ?doc=1&name=…&caption=…&invoices=[{month,kind}] с PDF в теле — выложить документ в канал для кнопок месяцев

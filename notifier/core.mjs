@@ -396,6 +396,22 @@ function formatStuckClosed(r, o) {
   return `✅ Сессия №${r.seqNo ?? o.seqNo} закрыта${r.totalKW ? ` · ${nf2.format(r.totalKW)} кВт⋅ч` : ''}${rub ? ` · ${nf2.format(rub)} ₽` : ''}`;
 }
 
+// Мощность по времени — тот же прореженный ряд (до 80 точек), что для графика в панели IT Charge: лёгкий запрос.
+export async function chargeCurve(token, id) {
+  const data = await gql(
+    'query($id: String) { TransactionCard(id: $id) { chartMeterValues { maxPower avgPower meterValues { timestamp power { value unit } soc { value } } } } }',
+    { id },
+    token,
+  );
+  const c = data.TransactionCard?.chartMeterValues;
+  const points = (c?.meterValues ?? []).map((m) => ({
+    t: Date.parse(m.timestamp),
+    kw: m.power?.value == null ? NaN : m.power.unit === 'W' ? m.power.value / 1000 : m.power.value,
+    soc: m.soc?.value ?? null,
+  }));
+  return { points, max: c?.maxPower ?? null, avg: c?.avgPower ?? null };
+}
+
 async function transactionById(token, id) {
   const data = await gql(`query($id: FilterUuid) { TransactionsList(id: $id, page: { size: 1, number: 1 }) { rows { ${TX_FIELDS} } } }`, { id: { eq: id } }, token);
   return data.TransactionsList.rows[0] ?? null;
@@ -973,19 +989,24 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   // сумма в панели не равна кВт⋅ч × цену — отдельным сообщением, ответом на сообщение о зарядке
   const mathMsgs = full ? mathUpdates(rows, state, now) : [];
 
+  const posted = []; // опубликованные зарядки — вызывающая сторона добавит к ним график
   if (charges.length) await loadCosts();
   const queue = [
     ...stationMsgs,
     ...stuckMsgs,
     ...failMsgs,
     ...followMsgs,
-    ...charges.map((t) => ({
-      text: formatMessage(t, { parallel: parallelInfo(t, rows, now), costs }),
-      apply: (msgId) => {
-        state.notified.push(t.id);
-        (state.chargeMsg ??= {})[t.id] = msgId;
-      },
-    })),
+    ...charges.map((t) => {
+      const text = formatMessage(t, { parallel: parallelInfo(t, rows, now), costs });
+      return {
+        text,
+        apply: (msgId) => {
+          state.notified.push(t.id);
+          (state.chargeMsg ??= {})[t.id] = msgId;
+          if (t.totalKW > 0 && msgId) posted.push({ id: t.id, msgId, text });
+        },
+      };
+    }),
     ...mathMsgs,
   ];
 
@@ -1049,5 +1070,5 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   if (state.mathSeen) state.mathSeen = state.mathSeen.slice(-KEEP_IDS);
   if (state.chargeMsg) state.chargeMsg = Object.fromEntries(Object.entries(state.chargeMsg).slice(-KEEP_CHARGE_MSG));
   log.push(`новых зарядок: ${charges.length}, событий связи: ${stationMsgs.length}, неудачных попыток: ${failMsgs.length} (+${followMsgs.length} ✅), зависших сессий: ${stuck.alerts.length} (+${stuckMsgs.length - stuck.alerts.length} ✅), суммы не сходятся: ${mathMsgs.length}, суточный итог: ${daily ? 'да' : 'нет'}, месячный итог: ${monthly ? 'да' : 'нет'}, опубликовано: ${sent}`);
-  return { state, token: client.token(), log: log.join('; '), error, opsChat: ops?.opsChat ?? opsChat };
+  return { state, token: client.token(), log: log.join('; '), error, posted, opsChat: ops?.opsChat ?? opsChat };
 }
