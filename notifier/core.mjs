@@ -27,6 +27,7 @@ const INITIATORS = { CUSTOMER: 'клиент', CHARGING_STATION: 'станция
 const FAIL_GRACE_MIN = 5;
 const FAIL_REPEAT_MIN = 20; // вторая неудачная попытка в пределах 20 мин — сразу тревога с телефоном
 const FAIL_FOLLOW_MIN = 60; // столько ждём, что клиент всё же зарядится, чтобы ответить ✅
+const OPS_STALE_MIN = 30; // тревога, которую не удалось отправить в группу оператора столько минут, уже не нужна
 // Клиент только что нормально зарядился — следующие отмены не тревога: случайно нажал или машина уже не берёт ток.
 const AFTER_CHARGE_MIN = 60;
 const AFTER_CHARGE_KWH = 5; // зарядка меньше этого могла оборваться в начале — такой клиент и правда может не суметь продолжить
@@ -826,6 +827,57 @@ export function itchargeClient(secrets, token) {
   return { withToken, token: () => token };
 }
 
+// Неудачные попытки — в группу оператора: те же правила, что в канале, но телефон — с первой же тревоги.
+async function notifyOps({ bot, chatId, opsChat, rows, state, now, failText }) {
+  let chat = opsChat;
+  let sent = 0;
+  // новая группа: попытки, начатые до её подключения, туда не шлём
+  if (state.ops?.chat !== chat.id) state.ops = { chat: chat.id, failSeen: rows.filter((r) => isFail(r) && tStart(r) < (chat.since ?? now)).map((r) => r.id), failOpen: {} };
+  const st = state.ops;
+  const post = async (text, replyTo) => {
+    const send = () => telegram(bot, 'sendMessage', {
+      chat_id: chat.id, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+      ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
+    });
+    let j = await send();
+    if (!j.ok && j.parameters?.migrate_to_chat_id) {
+      // обычная группа стала супергруппой — у неё новый id
+      chat = { ...chat, id: String(j.parameters.migrate_to_chat_id) };
+      st.chat = chat.id;
+      j = await send();
+    }
+    if (!j.ok) throw new Error(j.description ?? 'ошибка Telegram');
+    return j.result?.message_id ?? null;
+  };
+  try {
+    const { alerts, follows } = failureUpdates(rows, st, now);
+    for (const a of alerts) {
+      if (now - tStop(a.series[a.series.length - 1]) > OPS_STALE_MIN * 60e3) {
+        st.failSeen.push(...a.series.map((r) => r.id));
+        continue;
+      }
+      a.apply(await post(await failText(a, { chat: chat.id, phoneAlways: true }), a.replyTo));
+      sent++;
+    }
+    for (const f of follows) {
+      if (!f.silent) {
+        await post(f.text, f.replyTo);
+        sent++;
+      }
+      f.apply();
+    }
+    if (sent) delete st.broken;
+    return { opsChat: chat, sent, error: null };
+  } catch (err) {
+    // один раз предупреждаем в канале: оператор тревог не видит
+    if (!st.broken) {
+      const j = await telegram(bot, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: `⚠️ <b>Не могу написать в группу «${esc(chat.title ?? chat.id)}»</b> — оператор не видит неудачные попытки.\nПричина: ${esc(err.message)}` }).catch(() => ({}));
+      if (j.ok) st.broken = true;
+    }
+    return { opsChat: chat, sent, error: err.message };
+  }
+}
+
 export const tgCall = (botToken, method, payload) => telegram(botToken, method, payload);
 
 // Одна проверка. state — опубликованные зарядки, тревоги, дата последнего итога
@@ -833,7 +885,9 @@ export const tgCall = (botToken, method, payload) => telegram(botToken, method, 
 // каждую минуту. Возвращает новое состояние и токен — их нужно сохранить, даже если
 // в result.error пришла ошибка отправки: уже отправленное повторно не уйдёт.
 // getCosts(monthKwh) — цена света на кВт⋅ч по счетам ТНС (их хранит вызывающая сторона); без неё строки «чистыми» нет.
-export async function check({ secrets, state, token, test = false, monthlyTest = false, now = Date.now(), getCosts = null }) {
+// opsChat — { id, title, since } группы оператора: туда идут только неудачные попытки, сразу с телефоном — он звонит клиентам.
+// Если Telegram сменил id группы, новый вернётся в result.opsChat.
+export async function check({ secrets, state, token, test = false, monthlyTest = false, now = Date.now(), getCosts = null, opsChat = null }) {
   const bot = secrets.TELEGRAM_BOT_TOKEN?.trim();
   const chatId = normalizeChatId(secrets.TELEGRAM_CHAT_ID);
   const creds = { ITCHARGE_EMAIL: secrets.ITCHARGE_EMAIL?.trim(), ITCHARGE_PASSWORD: secrets.ITCHARGE_PASSWORD, TELEGRAM_BOT_TOKEN: bot, TELEGRAM_CHAT_ID: chatId };
@@ -852,13 +906,21 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   const log = [full ? 'полная выборка' : 'лёгкая проверка: без изменений'];
 
   // Телефон клиента показываем только в закрытом канале: в публичном его увидел бы кто угодно.
-  let channelPublic = null;
-  const phoneText = async (a) => {
-    channelPublic ??= await telegram(bot, 'getChat', { chat_id: chatId }).then((j) => !j.ok || Boolean(j.result?.username)).catch(() => true);
+  // Одна тревога может идти и в канал, и в группу оператора — данные о клиенте запрашиваем один раз.
+  const once = new Map();
+  const cached = (key, fn) => once.get(key) ?? once.set(key, fn()).get(key);
+  const phoneText = async (a, chat = chatId) => {
+    const isPublic = await cached(`chat:${chat}`, () => telegram(bot, 'getChat', { chat_id: chat }).then((j) => !j.ok || Boolean(j.result?.username)).catch(() => true));
     const n = a.series[0].authorization?.customer?.seqNo;
-    if (channelPublic) return `номер не показан: канал публичный — клиент №${n ?? '—'} в панели IT Charge`;
-    const phone = await withToken((t) => transactionPhone(t, a.txId)).catch(() => null);
+    if (isPublic) return `номер не показан: ${chat === chatId ? 'канал публичный' : 'группа публичная'} — клиент №${n ?? '—'} в панели IT Charge`;
+    const phone = await cached(`phone:${a.txId}`, () => withToken((t) => transactionPhone(t, a.txId)).catch(() => null));
     return phone ?? 'телефон в профиле клиента не указан';
+  };
+  const failText = async (a, { chat = chatId, phoneAlways = false } = {}) => {
+    const phone = a.needPhone || (phoneAlways && !a.ok) ? await phoneText(a, chat) : null;
+    if (a.kind === 'phoneReply') return formatPhoneReply(a, phone);
+    const history = a.customerId ? await cached(`history:${a.customerId}`, () => withToken((t) => customerSuccessCount(t, a.customerId)).catch(() => null)) : null;
+    return formatFailure(a, { history, now, phone });
   };
   // отпущенные кВт⋅ч за прошлые месяцы — раз в месяц, через 10 минут после его начала (в 00:00 идёт месячный итог)
   const curKey = monthKey(monthStart(now));
@@ -898,15 +960,7 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   const fail = full ? failureUpdates(rows, state, now) : { alerts: [], follows: [] };
   for (const f of fail.follows.filter((x) => x.silent)) f.apply();
   const failMsgs = [];
-  for (const a of fail.alerts) {
-    const phone = a.needPhone ? await phoneText(a) : null;
-    if (a.kind === 'phoneReply') {
-      failMsgs.push({ text: formatPhoneReply(a, phone), replyTo: a.replyTo, apply: a.apply });
-      continue;
-    }
-    const history = a.customerId ? await withToken((t) => customerSuccessCount(t, a.customerId)).catch(() => null) : null;
-    failMsgs.push({ text: formatFailure(a, { history, now, phone }), apply: a.apply });
-  }
+  for (const a of fail.alerts) failMsgs.push({ text: await failText(a), replyTo: a.replyTo, apply: a.apply });
   const followMsgs = fail.follows.filter((x) => !x.silent);
 
   // Зависшие сессии: тревога один раз, ✅ ответом, когда её закроют. Ушедшие из последних транзакций запрашиваем по id.
@@ -969,11 +1023,20 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   } catch (err) {
     error = err.message;
   }
+  // Группа оператора — после канала и независимо от него: свои отметки (state.ops), ошибка здесь канал не задерживает.
+  let ops = null;
+  if (opsChat && full) {
+    ops = await notifyOps({ bot, chatId, opsChat, rows, state, now, failText });
+    log.push(`группа оператора: отправлено ${ops.sent}${ops.error ? `, ошибка: ${ops.error}` : ''}`);
+  }
+  if (!opsChat) delete state.ops;
+
   if (full) {
     state.fullAt = now;
     // неудачная попытка ждёт своего таймера — следующую минуту тоже смотрим полностью
     const seen = new Set(state.failSeen ?? []);
-    state.failWait = rows.some((r) => isFail(r) && !seen.has(r.id));
+    const opsSeen = opsChat && new Set(state.ops?.failSeen ?? []);
+    state.failWait = rows.some((r) => isFail(r) && (!seen.has(r.id) || (opsSeen && !opsSeen.has(r.id) && now - tStop(r) < OPS_STALE_MIN * 60e3)));
     // сумма не сошлась, но сверять рано или сообщение не ушло — тоже
     const checked = new Set(state.mathSeen ?? []);
     state.mathWait = mismatched(rows).some((r) => !checked.has(r.id));
@@ -982,8 +1045,9 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   }
   state.notified = state.notified.slice(-KEEP_IDS);
   if (state.failSeen) state.failSeen = state.failSeen.slice(-KEEP_IDS);
+  if (state.ops?.failSeen) state.ops.failSeen = state.ops.failSeen.slice(-KEEP_IDS);
   if (state.mathSeen) state.mathSeen = state.mathSeen.slice(-KEEP_IDS);
   if (state.chargeMsg) state.chargeMsg = Object.fromEntries(Object.entries(state.chargeMsg).slice(-KEEP_CHARGE_MSG));
   log.push(`новых зарядок: ${charges.length}, событий связи: ${stationMsgs.length}, неудачных попыток: ${failMsgs.length} (+${followMsgs.length} ✅), зависших сессий: ${stuck.alerts.length} (+${stuckMsgs.length - stuck.alerts.length} ✅), суммы не сходятся: ${mathMsgs.length}, суточный итог: ${daily ? 'да' : 'нет'}, месячный итог: ${monthly ? 'да' : 'нет'}, опубликовано: ${sent}`);
-  return { state, token: client.token(), log: log.join('; '), error };
+  return { state, token: client.token(), log: log.join('; '), error, opsChat: ops?.opsChat ?? opsChat };
 }

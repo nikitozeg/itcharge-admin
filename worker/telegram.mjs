@@ -46,8 +46,46 @@ export async function handleUpdate(env, update, ctx) {
     if (post.text) return onText(env, post);
     return;
   }
+  const msg = update.message;
+  if (msg && /^(group|supergroup)$/.test(msg.chat?.type ?? '')) return onGroup(env, msg);
   const cb = update.callback_query;
   if (cb && isOurChat(env, cb.message?.chat)) return onCallback(env, cb);
+}
+
+// ---------- группа оператора ----------
+
+// В группе бот отвечает только на /start и /stop. В тревогах телефоны клиентов, поэтому подключить группу может
+// лишь администратор канала: иначе любой добавил бы бота к себе и получал бы номера.
+async function onGroup(env, msg) {
+  const db = env.DB;
+  const id = String(msg.chat.id);
+  const saved = JSON.parse((await getKv(db, 'opsChat')) ?? 'null');
+  if (msg.migrate_to_chat_id) {
+    if (saved?.id === id) await setKv(db, 'opsChat', JSON.stringify({ ...saved, id: String(msg.migrate_to_chat_id) }));
+    return;
+  }
+  const m = (msg.text ?? '').match(/^\/(start|stop)(?:@(\w+))?(?:\s|$)/i);
+  if (!m) return;
+  if (m[2] && (await tg(env, 'getMe', {})).result?.username?.toLowerCase() !== m[2].toLowerCase()) return; // команда другому боту
+  const member = msg.sender_chat ? null : await tg(env, 'getChatMember', { chat_id: normalizeChatId(env.TELEGRAM_CHAT_ID), user_id: msg.from?.id });
+  if (!['creator', 'administrator'].includes(member?.result?.status)) {
+    return send(env, id, '⛔ Подключить или отключить группу может только администратор канала с зарядками.\nЕсли вы пишете от имени группы, выключите анонимность в правах администратора и повторите команду.', replyTo(msg.message_id));
+  }
+  if (m[1].toLowerCase() === 'stop') {
+    if (saved?.id !== id) return send(env, id, 'Эта группа и так не подключена.', replyTo(msg.message_id));
+    await db.prepare("DELETE FROM kv WHERE k = 'opsChat'").run();
+    return send(env, id, '🔕 Отключено: сообщений о неудачных попытках здесь больше не будет.', replyTo(msg.message_id));
+  }
+  if (msg.chat.username) return send(env, id, '⛔ Группа публичная, а в тревогах телефоны клиентов. Сделайте её закрытой и повторите /start.', replyTo(msg.message_id));
+  await setKv(db, 'opsChat', JSON.stringify({ id, title: msg.chat.title ?? null, since: Date.now() }));
+  return send(env, id, [
+    '✅ <b>Группа подключена</b>',
+    'Сюда приходят только неудачные попытки зарядиться — с телефоном клиента, чтобы ему позвонить.',
+    '• тревога приходит, если клиент за 5 минут так и не начал заряжаться, а при второй неудаче подряд — сразу;',
+    '• если он потом зарядится, отвечу на тревогу ✅ — звонить уже не нужно.',
+    'Отключить: /stop',
+    ...(saved && saved.id !== id ? [`<i>Раньше тревоги шли в группу «${String(saved.title ?? saved.id).replace(/&/g, '&amp;').replace(/</g, '&lt;')}» — туда больше не пишу.</i>`] : []),
+  ].join('\n'), replyTo(msg.message_id));
 }
 
 // ---------- PDF счетов ----------
@@ -256,5 +294,5 @@ export async function postMenu(env) {
 }
 
 export async function setWebhook(env, origin) {
-  return tg(env, 'setWebhook', { url: `${origin}/tg`, secret_token: env.TG_WEBHOOK_SECRET, allowed_updates: ['channel_post', 'callback_query'] });
+  return tg(env, 'setWebhook', { url: `${origin}/tg`, secret_token: env.TG_WEBHOOK_SECRET, allowed_updates: ['channel_post', 'callback_query', 'message'] });
 }

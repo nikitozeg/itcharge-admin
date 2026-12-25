@@ -25,17 +25,19 @@ async function runOnce(env, { test = false, monthlyTest = false } = {}) {
   try {
     const stateRaw = await getKv(db, 'state');
     const token = await getKv(db, 'token');
+    const opsRaw = await getKv(db, 'opsChat'); // группа оператора, её подключают командой /start в группе
     let result;
     try {
       // цена света на кВт⋅ч — по счетам ТНС из D1, только когда есть что публиковать
       const getCosts = async (monthKwh) => electricityPerKwh(await loadInvoices(db), monthKwh);
-      result = await check({ secrets: env, state: stateRaw ? JSON.parse(stateRaw) : null, token, test, monthlyTest, now, getCosts });
+      result = await check({ secrets: env, state: stateRaw ? JSON.parse(stateRaw) : null, token, test, monthlyTest, now, getCosts, opsChat: opsRaw ? JSON.parse(opsRaw) : null });
     } catch (err) {
       result = { log: 'проверка не выполнена', error: err.message };
     }
     const nextState = result.state ? JSON.stringify(result.state) : null;
     if (nextState && nextState !== stateRaw) await setKv(db, 'state', nextState);
     if (result.token && result.token !== token) await setKv(db, 'token', result.token);
+    if (opsRaw && result.opsChat && JSON.stringify(result.opsChat) !== opsRaw) await setKv(db, 'opsChat', JSON.stringify(result.opsChat));
     await setKv(db, 'lastRun', JSON.stringify({ at: new Date(now).toISOString(), ok: !result.error }));
     return result;
   } finally {
