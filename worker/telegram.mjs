@@ -294,5 +294,8 @@ export async function postMenu(env) {
 }
 
 export async function setWebhook(env, origin) {
-  return tg(env, 'setWebhook', { url: `${origin}/tg`, secret_token: env.TG_WEBHOOK_SECRET, allowed_updates: ['channel_post', 'callback_query', 'message'] });
+  const set = await tg(env, 'setWebhook', { url: `${origin}/tg`, secret_token: env.TG_WEBHOOK_SECRET, allowed_updates: ['channel_post', 'callback_query', 'message'] });
+  // «already set» не говорит, применились ли новые виды обновлений, — показываем, что действует на самом деле
+  const { result: i } = await tg(env, 'getWebhookInfo', {});
+  return { ...set, info: i && { allowed_updates: i.allowed_updates, pending: i.pending_update_count, last_error: i.last_error_message ?? null } };
 }
