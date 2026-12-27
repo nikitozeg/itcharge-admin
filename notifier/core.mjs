@@ -843,8 +843,8 @@ export function itchargeClient(secrets, token) {
   return { withToken, token: () => token };
 }
 
-// Неудачные попытки — в группу оператора: те же правила, что в канале, но телефон — с первой же тревоги.
-async function notifyOps({ bot, chatId, opsChat, rows, state, now, failText }) {
+// В группу оператора — неудачные попытки (правила как в канале, но телефон с первой же тревоги) и зависшие сессии.
+async function notifyOps({ bot, chatId, opsChat, rows, stations, known, state, now, failText }) {
   let chat = opsChat;
   let sent = 0;
   // новая группа: попытки, начатые до её подключения, туда не шлём
@@ -875,7 +875,12 @@ async function notifyOps({ bot, chatId, opsChat, rows, state, now, failText }) {
       a.apply(await post(await failText(a, { chat: chat.id, phoneAlways: true }), a.replyTo));
       sent++;
     }
-    for (const f of follows) {
+    const stuck = stuckUpdates(rows, stations, st, now, known);
+    for (const s of stuck.alerts) {
+      s.apply(await post(s.text));
+      sent++;
+    }
+    for (const f of [...follows, ...stuck.follows]) {
       if (!f.silent) {
         await post(f.text, f.replyTo);
         sent++;
@@ -887,7 +892,7 @@ async function notifyOps({ bot, chatId, opsChat, rows, state, now, failText }) {
   } catch (err) {
     // один раз предупреждаем в канале: оператор тревог не видит
     if (!st.broken) {
-      const j = await telegram(bot, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: `⚠️ <b>Не могу написать в группу «${esc(chat.title ?? chat.id)}»</b> — оператор не видит неудачные попытки.\nПричина: ${esc(err.message)}` }).catch(() => ({}));
+      const j = await telegram(bot, 'sendMessage', { chat_id: chatId, parse_mode: 'HTML', text: `⚠️ <b>Не могу написать в группу «${esc(chat.title ?? chat.id)}»</b> — оператор не видит неудачные попытки и зависшие сессии.\nПричина: ${esc(err.message)}` }).catch(() => ({}));
       if (j.ok) st.broken = true;
     }
     return { opsChat: chat, sent, error: err.message };
@@ -901,7 +906,7 @@ export const tgCall = (botToken, method, payload) => telegram(botToken, method, 
 // каждую минуту. Возвращает новое состояние и токен — их нужно сохранить, даже если
 // в result.error пришла ошибка отправки: уже отправленное повторно не уйдёт.
 // getCosts(monthKwh) — цена света на кВт⋅ч по счетам ТНС (их хранит вызывающая сторона); без неё строки «чистыми» нет.
-// opsChat — { id, title, since } группы оператора: туда идут только неудачные попытки, сразу с телефоном — он звонит клиентам.
+// opsChat — { id, title, since } группы оператора: туда идут только неудачные попытки, сразу с телефоном — он звонит клиентам, — и зависшие сессии.
 // Если Telegram сменил id группы, новый вернётся в result.opsChat.
 export async function check({ secrets, state, token, test = false, monthlyTest = false, now = Date.now(), getCosts = null, opsChat = null }) {
   const bot = secrets.TELEGRAM_BOT_TOKEN?.trim();
@@ -980,7 +985,7 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   const followMsgs = fail.follows.filter((x) => !x.silent);
 
   // Зависшие сессии: тревога один раз, ✅ ответом, когда её закроют. Ушедшие из последних транзакций запрашиваем по id.
-  const gone = full ? Object.keys(state.stuck ?? {}).filter((id) => !rows.some((r) => r.id === id)) : [];
+  const gone = full ? [...new Set([state.stuck, opsChat && state.ops?.stuck].flatMap((s) => Object.keys(s || {})))].filter((id) => !rows.some((r) => r.id === id)) : [];
   const known = gone.length ? (await Promise.all(gone.map((id) => withToken((t) => transactionById(t, id)).catch(() => null)))).filter(Boolean) : [];
   const stuck = full ? stuckUpdates(rows, stations, state, now, known) : { alerts: [], follows: [] };
   for (const f of stuck.follows.filter((x) => x.silent)) f.apply();
@@ -1047,7 +1052,7 @@ export async function check({ secrets, state, token, test = false, monthlyTest =
   // Группа оператора — после канала и независимо от него: свои отметки (state.ops), ошибка здесь канал не задерживает.
   let ops = null;
   if (opsChat && full) {
-    ops = await notifyOps({ bot, chatId, opsChat, rows, state, now, failText });
+    ops = await notifyOps({ bot, chatId, opsChat, rows, stations, known, state, now, failText });
     log.push(`группа оператора: отправлено ${ops.sent}${ops.error ? `, ошибка: ${ops.error}` : ''}`);
   }
   if (!opsChat) delete state.ops;

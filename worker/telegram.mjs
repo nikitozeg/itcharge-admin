@@ -74,15 +74,16 @@ async function onGroup(env, msg) {
   if (m[1].toLowerCase() === 'stop') {
     if (saved?.id !== id) return send(env, id, 'Эта группа и так не подключена.', replyTo(msg.message_id));
     await db.prepare("DELETE FROM kv WHERE k = 'opsChat'").run();
-    return send(env, id, '🔕 Отключено: сообщений о неудачных попытках здесь больше не будет.', replyTo(msg.message_id));
+    return send(env, id, '🔕 Отключено: сообщений о неудачных попытках и зависших сессиях здесь больше не будет.', replyTo(msg.message_id));
   }
   if (msg.chat.username) return send(env, id, '⛔ Группа публичная, а в тревогах телефоны клиентов. Сделайте её закрытой и повторите /start.', replyTo(msg.message_id));
   await setKv(db, 'opsChat', JSON.stringify({ id, title: msg.chat.title ?? null, since: Date.now() }));
   return send(env, id, [
     '✅ <b>Группа подключена</b>',
-    'Сюда приходят только неудачные попытки зарядиться — с телефоном клиента, чтобы ему позвонить.',
+    'Сюда приходят неудачные попытки зарядиться — с телефоном клиента, чтобы ему позвонить, — и зависшие сессии.',
     '• тревога приходит, если клиент за 5 минут так и не начал заряжаться, а при второй неудаче подряд — сразу;',
-    '• если он потом зарядится, отвечу на тревогу ✅ — звонить уже не нужно.',
+    '• если он потом зарядится, отвечу на тревогу ✅ — звонить уже не нужно;',
+    '• зависшую сессию нужно закрыть в панели IT Charge — когда её закроют, тоже отвечу ✅.',
     'Отключить: /stop',
     ...(saved && saved.id !== id ? [`<i>Раньше тревоги шли в группу «${String(saved.title ?? saved.id).replace(/&/g, '&amp;').replace(/</g, '&lt;')}» — туда больше не пишу.</i>`] : []),
   ].join('\n'), replyTo(msg.message_id));
